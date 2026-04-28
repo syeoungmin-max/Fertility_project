@@ -1,0 +1,23 @@
+# 가상환경
+.venv/
+.venv1/
+
+# 대용량 원본 데이터 (경진대회 제공 데이터)
+train.csv
+test.csv
+
+# CatBoost 학습 로그/캐시
+catboost_info/
+
+# Python 캐시
+__pycache__/
+*.pyc
+*.pyo
+*.pyd
+.Python
+
+# Jupyter
+.ipynb_checkpoints/
+
+# IDE
+.idea/

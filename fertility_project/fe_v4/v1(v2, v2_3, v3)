@@ -1,0 +1,390 @@
+"""
+CatBoost 임신 성공 예측 파이프라인
+=====================================
+불임 원인 4그룹 분류 + fe_clean_v2_3/v3 스타일 피처 + CatBoost 5-Fold CV
+
+불임 원인 4그룹 정의:
+  Group 0: Male Factor     - 남성 요인만 있는 경우
+  Group 1: Female Factor   - 여성 요인만 있는 경우
+  Group 2: Combined        - 복합/부부 요인 또는 남녀 요인 동시
+  Group 3: Unknown/Other   - 불명확 또는 원인 없음
+
+사용법:
+  python catboost_infertility_pipeline.py
+  
+  또는 함수 직접 호출:
+  from catboost_infertility_pipeline import train_catboost
+  oof_auc, fold_aucs, submission = train_catboost(
+      train_path="train.csv",
+      test_path="test.csv",
+      output_path="submission.csv",
+  )
+"""
+
+import numpy as np
+import pandas as pd
+from catboost import CatBoostClassifier, Pool
+from sklearn.model_selection import StratifiedKFold
+from sklearn.metrics import roc_auc_score
+import os
+import warnings
+warnings.filterwarnings("ignore")
+
+
+# ─────────────────────────────────────────────────────────────────
+# 불임 원인 컬럼 정의
+# ─────────────────────────────────────────────────────────────────
+
+MALE_CAUSE_COLS = [
+    "남성 주 불임 원인", "남성 부 불임 원인",
+    "불임 원인 - 남성 요인",
+    "불임 원인 - 정자 농도", "불임 원인 - 정자 면역학적 요인",
+    "불임 원인 - 정자 운동성", "불임 원인 - 정자 형태",
+]
+FEMALE_CAUSE_COLS = [
+    "여성 주 불임 원인", "여성 부 불임 원인",
+    "불임 원인 - 난관 질환", "불임 원인 - 배란 장애",
+    "불임 원인 - 여성 요인", "불임 원인 - 자궁경부 문제", "불임 원인 - 자궁내막증",
+]
+COMBINED_CAUSE_COLS = ["부부 주 불임 원인", "부부 부 불임 원인"]
+UNKNOWN_CAUSE_COLS  = ["불명확 불임 원인"]
+
+# "N회" 형태로 인코딩된 횟수 컬럼
+COUNT_COLS_WITH_SUFFIX = [
+    "총 시술 횟수", "클리닉 내 총 시술 횟수", "IVF 시술 횟수", "DI 시술 횟수",
+    "총 임신 횟수", "IVF 임신 횟수", "DI 임신 횟수",
+    "총 출산 횟수", "IVF 출산 횟수", "DI 출산 횟수",
+]
+
+# 나이 매핑 (fe_clean_v3 스타일)
+AGE_ORDINAL_MAP = {
+    "만18-34세": 0, "만35-37세": 1, "만38-39세": 2,
+    "만40-42세": 3, "만43-44세": 4, "만45-50세": 5,
+}
+AGE_CLINICAL_MEDIAN = {
+    "만18-34세": 28.0, "만35-37세": 36.0, "만38-39세": 38.5,
+    "만40-42세": 41.0, "만43-44세": 43.5, "만45-50세": 47.5,
+}
+AGE_RISK_BUCKET = {
+    "만18-34세": "low", "만35-37세": "moderate", "만38-39세": "high",
+    "만40-42세": "very_high", "만43-44세": "extreme", "만45-50세": "extreme",
+}
+
+
+# ─────────────────────────────────────────────────────────────────
+# 불임 원인 4그룹 분류
+# ─────────────────────────────────────────────────────────────────
+
+def assign_infertility_group(df: pd.DataFrame) -> pd.Series:
+    """
+    불임 원인을 4그룹으로 분류 (우선순위: Combined > Male/Female only > Unknown)
+
+    Returns
+    -------
+    pd.Series[int8]
+        0=Male Factor, 1=Female Factor, 2=Combined, 3=Unknown/Other
+    """
+    male_flag     = df[[c for c in MALE_CAUSE_COLS    if c in df.columns]].fillna(0).max(axis=1)
+    female_flag   = df[[c for c in FEMALE_CAUSE_COLS  if c in df.columns]].fillna(0).max(axis=1)
+    combined_flag = df[[c for c in COMBINED_CAUSE_COLS if c in df.columns]].fillna(0).max(axis=1)
+
+    group = pd.Series(3, index=df.index, dtype="int8")   # default: Unknown
+    group[(female_flag == 1) & (male_flag == 0)]                              = 1  # Female only
+    group[(male_flag == 1)   & (female_flag == 0)]                            = 0  # Male only
+    group[(combined_flag == 1) | ((male_flag == 1) & (female_flag == 1))]    = 2  # Combined
+    return group
+
+
+# ─────────────────────────────────────────────────────────────────
+# 피처 엔지니어링
+# ─────────────────────────────────────────────────────────────────
+
+def build_features(df: pd.DataFrame) -> pd.DataFrame:
+    """
+    fe_clean_v2_3 + fe_clean_v3 스타일의 결합 피처를 생성합니다.
+    타겟/폴드 정보를 사용하지 않는 순수 결정론적 변환입니다.
+    """
+    out = df.copy()
+
+    # 1) "N회" 형태 → 숫자 변환
+    for col in COUNT_COLS_WITH_SUFFIX:
+        if col in out.columns:
+            out[col] = pd.to_numeric(
+                out[col].astype(str).str.replace("회", "", regex=False).str.strip(),
+                errors="coerce",
+            ).fillna(0)
+
+    # 2) cycle_type (시술 주기 분류)
+    fresh  = pd.to_numeric(out.get("신선 배아 사용 여부",  0), errors="coerce").fillna(0)
+    frozen = pd.to_numeric(out.get("동결 배아 사용 여부", 0), errors="coerce").fillna(0)
+    proc   = out["시술 유형"].fillna("Unknown").astype(str)
+
+    out["cycle_type"] = np.select(
+        [proc == "DI",
+         (fresh == 1) & (frozen == 0),
+         (frozen == 1) & (fresh == 0),
+         (fresh == 1) & (frozen == 1)],
+        ["DI", "fresh_IVF", "thawed_FET", "mixed_cycle"],
+        default="unknown_cycle",
+    )
+
+    # 3) 나이 임상 피처 (fe_clean_v3 스타일)
+    age_label = out["시술 당시 나이"].astype(str).str.strip()
+    out["age_ordinal"]         = age_label.map(AGE_ORDINAL_MAP).fillna(-1).astype("int8")
+    med = age_label.map(AGE_CLINICAL_MEDIAN).fillna(-1.0).astype("float32")
+    out["age_clinical_median"] = med
+    out["age_risk_bucket"]     = age_label.map(AGE_RISK_BUCKET).fillna("unknown")
+    med_c = med.clip(lower=0)
+    out["age_risk_35"]    = np.maximum(med_c - 34.0, 0.0).astype("float32")
+    out["age_risk_40"]    = np.maximum(med_c - 39.0, 0.0).astype("float32")
+    out["age_risk_35_sq"] = np.square(out["age_risk_35"]).astype("float32")
+    out["age_risk_40_sq"] = np.square(out["age_risk_40"]).astype("float32")
+    out["is_age_35_plus"] = (med >= 35.0).astype("int8")
+    out["is_age_38_plus"] = (med >= 38.0).astype("int8")
+    out["is_age_40_plus"] = (med >= 40.0).astype("int8")
+    out["is_age_42_plus"] = (med >= 42.0).astype("int8")
+
+    # 4) 불임 원인 4그룹
+    out["infertility_group"] = assign_infertility_group(out)
+    out["infertility_group_name"] = out["infertility_group"].map(
+        {0: "male_factor", 1: "female_factor", 2: "combined", 3: "unknown"}
+    )
+
+    # 5) 배아 ratio 피처
+    total  = out["총 생성 배아 수"].fillna(0).clip(lower=0)
+    trans  = out["이식된 배아 수"].fillna(0).clip(lower=0)
+    stored = out["저장된 배아 수"].fillna(0).clip(lower=0)
+    thawed = out["해동된 배아 수"].fillna(0)
+    icsi   = out["미세주입에서 생성된 배아 수"].fillna(0).clip(lower=0)
+
+    out["oocyte_scope_ratio"]      = (total  / (total + 1)).astype("float32")
+    out["icsi_oocyte_scope_ratio"] = (icsi   / (total + 1)).astype("float32")
+    out["transfer_ratio"]          = (trans  / (total + 1)).astype("float32")
+    out["storage_ratio"]           = (stored / (total + 1)).astype("float32")
+
+    # 6) 아웃라이어 시맨틱 플래그 (fe_clean_v2_3 스타일)
+    fresh_oo = out["수집된 신선 난자 수"].fillna(0)
+    cyc      = out["cycle_type"]
+
+    out["is_oocyte_scope_ratio_gt5"]      = (out["oocyte_scope_ratio"] > 5.0).astype("int8")
+    out["is_icsi_oocyte_scope_ratio_gt5"] = (out["icsi_oocyte_scope_ratio"] > 5.0).astype("int8")
+    out["is_fresh_cycle_with_thawed"]     = ((cyc == "fresh_IVF") & (thawed > 0)).astype("int8")
+    out["is_prior_frozen_dependency"]     = (thawed > stored).astype("int8")
+    out["is_stored_gt_created"]           = (stored > total).astype("int8")
+    out["is_fet_with_fresh_collection"]   = ((cyc == "thawed_FET") & (fresh_oo > 0)).astype("int8")
+    out["is_failed_ivf_with_transfer"]    = ((cyc == "unknown_cycle") & (trans > 0)).astype("int8")
+    out["outlier_signal_count"] = out[[
+        "is_oocyte_scope_ratio_gt5", "is_icsi_oocyte_scope_ratio_gt5",
+        "is_fresh_cycle_with_thawed", "is_prior_frozen_dependency",
+        "is_stored_gt_created", "is_fet_with_fresh_collection",
+        "is_failed_ivf_with_transfer",
+    ]].sum(axis=1).astype("int8")
+
+    # 7) 교차 피처
+    out["age_cycle_group"]       = age_label + "_" + cyc
+    out["age_proc_group"]        = age_label + "_" + out["시술 유형"].fillna("Unknown").astype(str)
+    out["age_infertility_group"] = age_label + "_" + out["infertility_group_name"].astype(str)
+
+    # 8) 시술 성공률
+    ivf_preg = pd.to_numeric(out["IVF 임신 횟수"], errors="coerce").fillna(0)
+    ivf_proc = pd.to_numeric(out["IVF 시술 횟수"], errors="coerce").fillna(0)
+    tot_birth= pd.to_numeric(out["총 출산 횟수"],  errors="coerce").fillna(0)
+    tot_preg = pd.to_numeric(out["총 임신 횟수"],  errors="coerce").fillna(0)
+    out["total_ivf_preg_ratio"]   = (ivf_preg / (ivf_proc + 1)).astype("float32")
+    out["total_live_birth_ratio"] = (tot_birth / (tot_preg + 1)).astype("float32")
+
+    return out
+
+
+# ─────────────────────────────────────────────────────────────────
+# 피처 컬럼 목록
+# ─────────────────────────────────────────────────────────────────
+
+NUMERIC_COLS = [
+    "총 시술 횟수", "클리닉 내 총 시술 횟수", "IVF 시술 횟수", "DI 시술 횟수",
+    "총 임신 횟수", "IVF 임신 횟수", "DI 임신 횟수",
+    "총 출산 횟수", "IVF 출산 횟수", "DI 출산 횟수",
+    "총 생성 배아 수", "미세주입된 난자 수", "미세주입에서 생성된 배아 수",
+    "이식된 배아 수", "미세주입 배아 이식 수", "저장된 배아 수",
+    "미세주입 후 저장된 배아 수", "해동된 배아 수", "해동 난자 수",
+    "수집된 신선 난자 수", "저장된 신선 난자 수",
+    "혼합된 난자 수", "파트너 정자와 혼합된 난자 수", "기증자 정자와 혼합된 난자 수",
+    "난자 기증자 나이", "정자 기증자 나이",
+    "난자 채취 경과일", "난자 혼합 경과일", "배아 이식 경과일",
+    # 엔지니어링 피처
+    "age_ordinal", "age_clinical_median",
+    "age_risk_35", "age_risk_40", "age_risk_35_sq", "age_risk_40_sq",
+    "is_age_35_plus", "is_age_38_plus", "is_age_40_plus", "is_age_42_plus",
+    "infertility_group",
+    "oocyte_scope_ratio", "icsi_oocyte_scope_ratio", "transfer_ratio", "storage_ratio",
+    "is_oocyte_scope_ratio_gt5", "is_icsi_oocyte_scope_ratio_gt5",
+    "is_fresh_cycle_with_thawed", "is_prior_frozen_dependency",
+    "is_stored_gt_created", "is_fet_with_fresh_collection",
+    "is_failed_ivf_with_transfer", "outlier_signal_count",
+    "total_ivf_preg_ratio", "total_live_birth_ratio",
+    # 이진 플래그
+    "배란 자극 여부", "단일 배아 이식 여부",
+    "착상 전 유전 검사 사용 여부", "착상 전 유전 진단 사용 여부",
+    "동결 배아 사용 여부", "신선 배아 사용 여부", "기증 배아 사용 여부", "대리모 여부",
+    "남성 주 불임 원인", "남성 부 불임 원인",
+    "여성 주 불임 원인", "여성 부 불임 원인",
+    "부부 주 불임 원인", "부부 부 불임 원인", "불명확 불임 원인",
+    "불임 원인 - 난관 질환", "불임 원인 - 남성 요인", "불임 원인 - 배란 장애",
+    "불임 원인 - 자궁경부 문제", "불임 원인 - 자궁내막증",
+    "불임 원인 - 정자 농도", "불임 원인 - 정자 면역학적 요인",
+    "불임 원인 - 정자 운동성", "불임 원인 - 정자 형태",
+]
+
+CATEGORICAL_COLS = [
+    "시술 유형", "특정 시술 유형", "시술 당시 나이",
+    "배란 유도 유형", "배아 생성 주요 이유",
+    "난자 출처", "정자 출처",
+    "cycle_type", "age_risk_bucket",
+    "infertility_group_name", "age_cycle_group", "age_proc_group", "age_infertility_group",
+]
+
+
+def prepare_xy(df: pd.DataFrame, target_col: str = "임신 성공 여부"):
+    avail_num = [c for c in NUMERIC_COLS   if c in df.columns]
+    avail_cat = [c for c in CATEGORICAL_COLS if c in df.columns]
+    feat_cols = avail_num + avail_cat
+
+    X = df[feat_cols].copy()
+    for c in avail_cat:
+        X[c] = X[c].fillna("__missing__").astype(str)
+    for c in avail_num:
+        X[c] = pd.to_numeric(X[c], errors="coerce").fillna(0)
+
+    y = df[target_col] if target_col in df.columns else None
+    return X, y, avail_cat
+
+
+# ─────────────────────────────────────────────────────────────────
+# 학습 (5-Fold Stratified CV)
+# ─────────────────────────────────────────────────────────────────
+
+def train_catboost(
+    train_path: str,
+    test_path: str,
+    output_path: str,
+    n_folds: int = 5,
+    iterations: int = 2000,
+    learning_rate: float = 0.05,
+):
+    """
+    CatBoost 5-Fold CV 학습 및 제출 파일 생성
+
+    Parameters
+    ----------
+    train_path   : 학습 CSV 경로
+    test_path    : 테스트 CSV 경로
+    output_path  : 제출 CSV 저장 경로
+    n_folds      : Stratified K-Fold 수 (기본 5)
+    iterations   : CatBoost iterations (기본 2000, early stopping 적용)
+    learning_rate: 학습률 (기본 0.05)
+
+    Returns
+    -------
+    oof_auc   : OOF ROC-AUC
+    fold_aucs : 각 fold AUC 리스트
+    submission: 제출 DataFrame
+    """
+    print("📂 데이터 로딩...")
+    train_raw = pd.read_csv(train_path)
+    test_raw  = pd.read_csv(test_path)
+
+    print("⚙️  피처 엔지니어링...")
+    train_fe = build_features(train_raw)
+    test_fe  = build_features(test_raw)
+
+    # 4그룹 통계 출력
+    gname = {0: "Male Factor", 1: "Female Factor", 2: "Combined", 3: "Unknown/Other"}
+    print("\n📊 불임 원인 4그룹 분포 (Train)")
+    print("─" * 55)
+    for g in range(4):
+        mask = train_fe["infertility_group"] == g
+        cnt  = mask.sum()
+        rate = train_fe.loc[mask, "임신 성공 여부"].mean()
+        print(f"  Group {g}: {gname[g]:<20} {cnt:>7,}건  임신성공률 {rate:.1%}")
+    print("─" * 55)
+
+    X_train, y_train, cat_cols = prepare_xy(train_fe)
+    X_test,  _,       _        = prepare_xy(test_fe)
+    X_test = X_test.reindex(columns=X_train.columns, fill_value=0)
+    for c in cat_cols:
+        if c in X_test.columns:
+            X_test[c] = X_test[c].fillna("__missing__").astype(str)
+
+    cat_idx = [X_train.columns.get_loc(c) for c in cat_cols if c in X_train.columns]
+
+    params = dict(
+        iterations          = iterations,
+        learning_rate       = learning_rate,
+        depth               = 7,
+        l2_leaf_reg         = 3.0,
+        random_strength     = 1.0,
+        bagging_temperature = 1.0,
+        border_count        = 128,
+        loss_function       = "Logloss",
+        eval_metric         = "AUC",
+        od_type             = "Iter",
+        od_wait             = 100,
+        random_seed         = 42,
+        verbose             = 200,
+        thread_count        = -1,
+    )
+
+    skf = StratifiedKFold(n_splits=n_folds, shuffle=True, random_state=42)
+    oof_preds  = np.zeros(len(X_train))
+    test_preds = np.zeros(len(X_test))
+    fold_aucs  = []
+
+    print(f"\n🔁 {n_folds}-Fold CV | Features: {X_train.shape[1]} | Categorical: {len(cat_cols)}\n")
+
+    for fold, (tr_idx, val_idx) in enumerate(skf.split(X_train, y_train), 1):
+        print(f"  ── Fold {fold} ──")
+        tr_pool  = Pool(X_train.iloc[tr_idx],  label=y_train.iloc[tr_idx],  cat_features=cat_idx)
+        val_pool = Pool(X_train.iloc[val_idx], label=y_train.iloc[val_idx], cat_features=cat_idx)
+        te_pool  = Pool(X_test, cat_features=cat_idx)
+
+        model = CatBoostClassifier(**params)
+        model.fit(tr_pool, eval_set=val_pool, use_best_model=True)
+
+        val_pred  = model.predict_proba(val_pool)[:, 1]
+        test_pred = model.predict_proba(te_pool)[:, 1]
+
+        oof_preds[val_idx] = val_pred
+        test_preds += test_pred / n_folds
+
+        auc = roc_auc_score(y_train.iloc[val_idx], val_pred)
+        fold_aucs.append(auc)
+        print(f"  ✔ Fold {fold} AUC: {auc:.5f}\n")
+
+    oof_auc = roc_auc_score(y_train, oof_preds)
+    print("─" * 55)
+    print(f"  OOF AUC  : {oof_auc:.5f}")
+    print(f"  Mean±Std : {np.mean(fold_aucs):.5f} ± {np.std(fold_aucs):.5f}")
+    print("─" * 55)
+
+    os.makedirs(os.path.dirname(output_path) or ".", exist_ok=True)
+    submission = pd.DataFrame({"ID": test_raw["ID"], "probability": test_preds})
+    submission.to_csv(output_path, index=False)
+    print(f"\n💾 제출 파일 저장: {output_path}")
+    print(submission.describe())
+
+    return oof_auc, fold_aucs, submission
+
+
+# ─────────────────────────────────────────────────────────────────
+# Entry point
+# ─────────────────────────────────────────────────────────────────
+
+if __name__ == "__main__":
+    oof_auc, fold_aucs, submission = train_catboost(
+        train_path    = "train.csv",        # ← 경로 수정
+        test_path     = "test.csv",         # ← 경로 수정
+        output_path   = "submission_catboost.csv",
+        n_folds       = 5,
+        iterations    = 2000,
+        learning_rate = 0.05,
+    )
